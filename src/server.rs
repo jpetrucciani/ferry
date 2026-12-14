@@ -1084,7 +1084,7 @@ impl SessionState {
             }
             replay_messages
         } else {
-            delivery.queued_messages.drain(..).collect::<VecDeque<_>>()
+            std::mem::take(&mut delivery.queued_messages)
         };
 
         let (sender, receiver) = mpsc::channel(GET_STREAM_CAPACITY);
