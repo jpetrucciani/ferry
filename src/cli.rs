@@ -88,6 +88,10 @@ pub struct ServeCli {
     #[arg(long = "idle-timeout")]
     pub idle_timeout: Option<u64>,
 
+    /// Maximum number of concurrent sessions allowed in serve mode.
+    #[arg(long = "max-sessions")]
+    pub max_sessions: Option<usize>,
+
     #[arg(long = "log-level", value_enum)]
     pub log_level: Option<LogLevelArg>,
 

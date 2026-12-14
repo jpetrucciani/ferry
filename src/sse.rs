@@ -1,6 +1,10 @@
+use std::mem;
 use std::time::Duration;
 
 use crate::error::{Error, Result};
+
+const MAX_SSE_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+const UTF8_BOM: char = '\u{FEFF}';
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SseEvent {
@@ -13,6 +17,8 @@ pub struct SseEvent {
 #[derive(Debug, Default)]
 pub struct SseParser {
     buffer: Vec<u8>,
+    cursor: usize,
+    started: bool,
     current_event: Option<String>,
     current_data: String,
     current_id: Option<String>,
@@ -26,12 +32,28 @@ impl SseParser {
     }
 
     pub fn feed(&mut self, chunk: &[u8]) -> Result<Vec<SseEvent>> {
+        let unread = self.buffer.len().saturating_sub(self.cursor);
+        if unread.saturating_add(chunk.len()) > MAX_SSE_BUFFER_BYTES {
+            self.buffer.clear();
+            self.cursor = 0;
+            return Err(Error::Message(format!(
+                "SSE buffer exceeded maximum size ({MAX_SSE_BUFFER_BYTES} bytes)"
+            )));
+        }
+
         self.buffer.extend_from_slice(chunk);
         let mut events = Vec::new();
 
-        while let Some(line) = self.next_line() {
-            let line = String::from_utf8(line)
+        while let Some((start, end)) = self.next_line_range() {
+            let mut line = std::str::from_utf8(&self.buffer[start..end])
                 .map_err(|error| Error::Message(format!("invalid SSE UTF-8: {error}")))?;
+
+            if !self.started {
+                self.started = true;
+                if let Some(stripped) = line.strip_prefix(UTF8_BOM) {
+                    line = stripped;
+                }
+            }
 
             if line.is_empty() {
                 if let Some(event) = self.finish_event() {
@@ -46,7 +68,7 @@ impl SseParser {
 
             let (field, value) = match line.split_once(':') {
                 Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
-                None => (line.as_str(), ""),
+                None => (line, ""),
             };
 
             match field {
@@ -68,6 +90,7 @@ impl SseParser {
             }
         }
 
+        self.compact_buffer();
         Ok(events)
     }
 
@@ -75,20 +98,23 @@ impl SseParser {
         self.finish_event()
     }
 
-    /// Splits off the next line, accepting CRLF, LF, or a bare CR as the terminator.
-    fn next_line(&mut self) -> Option<Vec<u8>> {
-        if self.skip_leading_lf && !self.buffer.is_empty() {
+    /// Returns the `(start, end)` byte range of the next line in `self.buffer`, accepting
+    /// CRLF, LF, or a bare CR as the terminator, advancing `self.cursor` in O(1).
+    fn next_line_range(&mut self) -> Option<(usize, usize)> {
+        if self.skip_leading_lf && self.cursor < self.buffer.len() {
             self.skip_leading_lf = false;
-            if self.buffer[0] == b'\n' {
-                self.buffer.drain(..1);
+            if self.buffer[self.cursor] == b'\n' {
+                self.cursor += 1;
             }
         }
 
-        let position = self
-            .buffer
+        let remaining = &self.buffer[self.cursor..];
+        let rel_pos = remaining
             .iter()
             .position(|byte| *byte == b'\n' || *byte == b'\r')?;
-        let terminator_len = match (self.buffer[position], self.buffer.get(position + 1)) {
+        let start = self.cursor;
+        let end = start + rel_pos;
+        let terminator_len = match (self.buffer[end], self.buffer.get(end + 1)) {
             (b'\r', Some(b'\n')) => 2,
             (b'\r', None) => {
                 // The matching LF of a CRLF may arrive with the next chunk.
@@ -98,19 +124,32 @@ impl SseParser {
             _ => 1,
         };
 
-        let line = self.buffer[..position].to_vec();
-        self.buffer.drain(..position + terminator_len);
-        Some(line)
+        self.cursor = end + terminator_len;
+        Some((start, end))
+    }
+
+    fn compact_buffer(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        if self.cursor >= self.buffer.len() {
+            self.buffer.clear();
+        } else {
+            self.buffer.drain(..self.cursor);
+        }
+        self.cursor = 0;
     }
 
     fn finish_event(&mut self) -> Option<SseEvent> {
-        if self.current_data.is_empty() && self.current_event.is_none() && self.current_id.is_none()
+        if self.current_data.is_empty()
+            && self.current_event.is_none()
+            && self.current_id.is_none()
+            && self.current_retry.is_none()
         {
-            self.current_retry = None;
             return None;
         }
 
-        let mut data = self.current_data.clone();
+        let mut data = mem::take(&mut self.current_data);
         if data.ends_with('\n') {
             data.pop();
         }
@@ -118,17 +157,12 @@ impl SseParser {
         let event = SseEvent {
             event: self
                 .current_event
-                .clone()
+                .take()
                 .unwrap_or_else(|| "message".to_string()),
             data,
-            id: self.current_id.clone(),
-            retry: self.current_retry,
+            id: self.current_id.take(),
+            retry: self.current_retry.take(),
         };
-
-        self.current_event = None;
-        self.current_data.clear();
-        self.current_id = None;
-        self.current_retry = None;
 
         Some(event)
     }
@@ -169,5 +203,32 @@ mod tests {
             .map(|event| event.data)
             .collect::<Vec<_>>();
         assert_eq!(data, vec!["one".to_string(), "two".to_string()]);
+    }
+
+    #[test]
+    fn preserves_standalone_retry_events() {
+        let mut parser = SseParser::new();
+        let events = parser.feed(b"retry: 2500\n\n").expect("parse");
+
+        assert_eq!(
+            events,
+            vec![SseEvent {
+                event: "message".to_string(),
+                data: String::new(),
+                id: None,
+                retry: Some(Duration::from_millis(2_500)),
+            }]
+        );
+    }
+
+    #[test]
+    fn strips_leading_utf8_bom() {
+        let mut parser = SseParser::new();
+        let events = parser
+            .feed("\u{FEFF}data: {\"ok\":true}\n\n".as_bytes())
+            .expect("parse");
+
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data, "{\"ok\":true}");
     }
 }

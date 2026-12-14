@@ -2,94 +2,298 @@ name: Release
 
 on:
   push:
-    tags:
-      - 'v*'
+    branches: [main]
   workflow_dispatch:
+    inputs:
+      force:
+        description: 'Rebuild and update release even if tag already exists'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build:
-    name: build ${{ matrix.target }} on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            artifact_name: ferry
-            artifact_suffix: linux-amd64
-          - os: ubuntu-latest
-            target: aarch64-unknown-linux-gnu
-            artifact_name: ferry
-            artifact_suffix: linux-aarch64
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            artifact_name: ferry
-            artifact_suffix: macos-aarch64
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            artifact_name: ferry.exe
-            artifact_suffix: windows-amd64
-
+  check:
+    name: Check Cargo.toml version & CHANGELOG.md
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.meta.outputs.should_release }}
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
     steps:
-      - name: checkout
-        uses: actions/checkout@v6.0.1
+      - uses: actions/checkout@v4
 
-      - name: install rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@v1.15.2
-        with:
-          target: ${{ matrix.target }}
-
-      - name: install cross-compilation tools (Linux ARM)
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu
-
-      - name: build
-        run: cargo build --release --target ${{ matrix.target }}
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-
-      - name: prepare artifact
+      - id: meta
+        name: Resolve version, tag existence, and changelog entry
         shell: bash
         run: |
-          cd target/${{ matrix.target }}/release
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            7z a ../../../ferry-${{ matrix.artifact_suffix }}.zip ${{ matrix.artifact_name }}
-          else
-            tar czf ../../../ferry-${{ matrix.artifact_suffix }}.tar.gz ${{ matrix.artifact_name }}
+          set -euo pipefail
+          VERSION="$(python3 -c '
+          import tomllib, pathlib
+          data = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          ver = data.get("workspace", {}).get("package", {}).get("version") or data.get("package", {}).get("version")
+          if not ver:
+              raise SystemExit("error: could not find version in Cargo.toml")
+          print(ver)
+          ')"
+          TAG="v${VERSION}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+          TAG_EXISTS=false
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            TAG_EXISTS=true
           fi
 
-      - name: upload artifact
-        uses: actions/upload-artifact@v6
+          if [[ "${TAG_EXISTS}" == "true" && "${{ inputs.force }}" != "true" ]]; then
+            echo "Tag ${TAG} already exists on origin; skipping release."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          python3 - "${VERSION}" <<'PY'
+          import pathlib, re, sys
+          version = sys.argv[1]
+          p = pathlib.Path("CHANGELOG.md")
+          if not p.is_file():
+              sys.exit("error: CHANGELOG.md not found")
+          text = p.read_text(encoding="utf-8")
+          m = re.search(rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.M | re.S)
+          if not m or not m.group(1).strip():
+              sys.exit(f"error: CHANGELOG.md is missing a non-empty '## [{version}]' section for release {version}")
+          print(f"Verified CHANGELOG.md section for {version}.")
+          PY
+
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
+          echo "Ready to build and release ${TAG}."
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: check
+    if: needs.check.outputs.should_release == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            nix_system: x86_64-linux
+            os: ubuntu-latest
+            is_musl: true
+            is_windows: false
+          - target: aarch64-unknown-linux-musl
+            nix_system: aarch64-linux
+            os: ubuntu-24.04-arm
+            is_musl: true
+            is_windows: false
+          - target: aarch64-apple-darwin
+            nix_system: aarch64-darwin
+            os: macos-latest
+            is_musl: false
+            is_windows: false
+          - target: x86_64-pc-windows-msvc
+            nix_system: x86_64-windows
+            os: windows-latest
+            is_musl: false
+            is_windows: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install musl toolchain
+        if: matrix.is_musl
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          name: ferry-${{ matrix.artifact_suffix }}
-          path: ferry-${{ matrix.artifact_suffix }}.*
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binary
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          IS_MUSL: ${{ matrix.is_musl }}
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+        run: |
+          set -euo pipefail
+          EXTRA_FLAGS=""
+          if [[ "${IS_MUSL}" == "true" ]]; then
+            EXTRA_FLAGS="-C target-feature=+crt-static"
+          fi
+          RUSTFLAGS="${EXTRA_FLAGS}" \
+            cargo build --release --locked --bin ferry --target "${TARGET}"
+
+      - name: Verify and package Unix release archive
+        if: '!matrix.is_windows'
+        shell: bash
+        env:
+          TAG: ${{ needs.check.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          NIX_SYSTEM: ${{ matrix.nix_system }}
+          IS_MUSL: ${{ matrix.is_musl }}
+        run: |
+          set -euo pipefail
+          BIN="target/${TARGET}/release/ferry"
+          ARCHIVE="ferry-${TAG}-${TARGET}"
+          STAGE="dist/${ARCHIVE}"
+
+          mkdir -p \
+            "${STAGE}/bin" \
+            "dist/static/${NIX_SYSTEM}"
+
+          cp "${BIN}" "${STAGE}/bin/ferry"
+          chmod +x "${STAGE}/bin/ferry"
+
+          file "${STAGE}/bin/ferry"
+          if [[ "${IS_MUSL}" == "true" ]]; then
+            if ldd "${STAGE}/bin/ferry" 2>&1 | grep -q '=>'; then
+              echo "error: expected statically linked musl binary, got dynamic dependencies:" >&2
+              ldd "${STAGE}/bin/ferry" >&2
+              exit 1
+            fi
+          fi
+
+          "${STAGE}/bin/ferry" --version
+
+          for doc in LICENSE README.md; do
+            if [[ -f "${doc}" ]]; then
+              cp "${doc}" "${STAGE}/"
+            fi
+          done
+
+          tar -C dist -czf "dist/${ARCHIVE}.tar.gz" "${ARCHIVE}"
+
+          cp "${BIN}" "dist/static/${NIX_SYSTEM}/ferry"
+          chmod +x "dist/static/${NIX_SYSTEM}/ferry"
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd "dist/static/${NIX_SYSTEM}" && sha256sum ferry > ferry.sha256)
+          else
+            (cd "dist/static/${NIX_SYSTEM}" && shasum -a 256 ferry > ferry.sha256)
+          fi
+
+      - name: Verify and package Windows release archive
+        if: matrix.is_windows
+        shell: bash
+        env:
+          TAG: ${{ needs.check.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          BIN="target/${TARGET}/release/ferry.exe"
+          ARCHIVE="ferry-${TAG}-${TARGET}"
+          STAGE="dist/${ARCHIVE}"
+
+          mkdir -p "${STAGE}"
+          cp "${BIN}" "${STAGE}/ferry.exe"
+          "${STAGE}/ferry.exe" --version
+
+          for doc in LICENSE README.md; do
+            if [[ -f "${doc}" ]]; then
+              cp "${doc}" "${STAGE}/"
+            fi
+          done
+
+          (cd dist && 7z a "${ARCHIVE}.zip" "${ARCHIVE}")
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            dist/ferry-*.tar.gz
+            dist/ferry-*.zip
+          if-no-files-found: error
+
+      - name: Upload static binary artifact
+        if: '!matrix.is_windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: static-${{ matrix.nix_system }}
+          path: dist/static/${{ matrix.nix_system }}
+          if-no-files-found: error
 
   release:
-    name: publish release
-    needs: build
+    name: Create Tag & GitHub Release
+    needs: [check, build]
+    if: needs.check.outputs.should_release == 'true'
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
-      - name: download artifacts
-        uses: actions/download-artifact@v6
+      - uses: actions/checkout@v4
+
+      - name: Download release archives
+        uses: actions/download-artifact@v4
         with:
           path: artifacts
+          pattern: release-*
+          merge-multiple: true
 
-      - name: flatten files
+      - name: Download standalone static binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: static
+          pattern: static-*
+
+      - name: Stage standalone binaries and generate SHA256SUMS.txt
+        shell: bash
         run: |
-          mkdir release-files
-          find artifacts -type f -name 'ferry-*' -exec mv {} release-files/ \;
+          set -euo pipefail
+          for sys in x86_64-linux aarch64-linux aarch64-darwin; do
+            cp "static/static-${sys}/ferry" "artifacts/ferry-${sys}"
+            chmod +x "artifacts/ferry-${sys}"
+          done
+          cd artifacts
+          sha256sum ferry-*.tar.gz ferry-*.zip ferry-x86_64-linux ferry-aarch64-linux ferry-aarch64-darwin \
+            | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
-      - name: upload to release
+      - name: Extract release notes from CHANGELOG.md
+        shell: bash
+        env:
+          TAG: ${{ needs.check.outputs.tag }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib, re
+
+          version = os.environ["VERSION"]
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          m = re.search(rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.M | re.S)
+          if not m or not m.group(1).strip():
+              raise SystemExit(f"error: missing CHANGELOG.md section for {version}")
+          pathlib.Path("release-notes.md").write_text(m.group(1).strip() + "\n", encoding="utf-8")
+          PY
+          cat release-notes.md
+
+      - name: Create Tag & Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: release-files/*
-          tag_name: ${{ github.ref_name }}
-          make_latest: true
-          generate_release_notes: true
+          tag_name: ${{ needs.check.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: ferry ${{ needs.check.outputs.tag }}
+          body_path: release-notes.md
+          generate_release_notes: false
+          files: |
+            artifacts/ferry-*.tar.gz
+            artifacts/ferry-*.zip
+            artifacts/ferry-x86_64-linux
+            artifacts/ferry-aarch64-linux
+            artifacts/ferry-aarch64-darwin
+            artifacts/SHA256SUMS.txt

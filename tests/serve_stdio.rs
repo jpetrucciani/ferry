@@ -211,3 +211,134 @@ async fn serve_stdio_reaps_idle_sessions() -> Result<(), Box<dyn std::error::Err
     ferry.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn serve_stdio_enforces_max_sessions_and_isolates_transports(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut ferry = FerryProcess::spawn_stdio_with(&["--max-sessions", "1"]).await?;
+    let client = reqwest::Client::new();
+
+    let initialize = client
+        .post(format!("{}/mcp", ferry.base_url))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": PROTOCOL_VERSION }
+        }))
+        .send()
+        .await?;
+    assert_eq!(initialize.status(), StatusCode::OK);
+    let session_id = header_str(initialize.headers(), "mcp-session-id")?.to_string();
+
+    // A second session must be rejected with 503 once max_sessions is reached.
+    let overflow = client
+        .post(format!("{}/mcp", ferry.base_url))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": PROTOCOL_VERSION }
+        }))
+        .send()
+        .await?;
+    assert_eq!(overflow.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // Cross-transport session confusion: legacy /messages must reject Streamable HTTP session IDs.
+    let cross = client
+        .post(format!(
+            "{}/messages?session_id={session_id}",
+            ferry.base_url
+        ))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "delayed_echo",
+            "params": { "value": "hijack" }
+        }))
+        .send()
+        .await?;
+    assert_eq!(cross.status(), StatusCode::NOT_FOUND);
+
+    ferry.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn serve_stdio_graceful_shutdown_closes_open_sse_streams(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    drop(listener);
+
+    let config = ferry::server::ServeConfig::from_cli(ferry::cli::ServeCli {
+        listen: Some(addr),
+        path: Some("/mcp".to_string()),
+        legacy_sse_path: Some("/sse".to_string()),
+        legacy_messages_path: Some("/messages".to_string()),
+        health_path: Some("/health".to_string()),
+        auth_bearer_token: None,
+        auth_headers: Vec::new(),
+        allow_origins: Vec::new(),
+        idle_timeout: None,
+        max_sessions: None,
+        log_level: Some(ferry::cli::LogLevelArg::Warn),
+        log_file: None,
+        config: None,
+        backend: Some(ferry::cli::ServeBackendCli::Stdio(
+            ferry::cli::ServeStdioCli {
+                command: vec![env!("CARGO_BIN_EXE_ferry_test_server").to_string()],
+            },
+        )),
+    })?;
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move {
+        ferry::server::run(config, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    let base_url = format!("http://{addr}");
+    let client = reqwest::Client::new();
+    for _ in 0..50 {
+        if client
+            .get(format!("{base_url}/health"))
+            .send()
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+
+    let init = client
+        .post(format!("{base_url}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": PROTOCOL_VERSION }
+        }))
+        .send()
+        .await?;
+    assert_eq!(init.status(), StatusCode::OK);
+    let session_id = header_str(init.headers(), "mcp-session-id")?.to_string();
+
+    // Open a live GET SSE stream so shutdown must actively close it.
+    let mut sse = client
+        .get(format!("{base_url}/mcp"))
+        .header("mcp-session-id", &session_id)
+        .header("mcp-protocol-version", PROTOCOL_VERSION)
+        .send()
+        .await?;
+    assert_eq!(sse.status(), StatusCode::OK);
+    let _ready = read_sse_event(&mut sse).await?;
+
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), server_task).await???;
+    drop(sse);
+    Ok(())
+}

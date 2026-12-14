@@ -1,7 +1,10 @@
+#![forbid(unsafe_code)]
+
 pub mod cli;
 pub mod config;
 pub mod error;
 pub mod logging;
+pub(crate) mod protocol;
 pub mod retry;
 pub mod server;
 pub mod sse;

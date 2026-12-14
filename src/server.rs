@@ -4,7 +4,6 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -23,7 +22,7 @@ use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{sleep, timeout};
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::{error, info, warn};
@@ -31,16 +30,16 @@ use tracing::{error, info, warn};
 use crate::cli::{ServeBackendCli, ServeCli, ServeRelayCli, ServeStdioCli};
 use crate::config::{Config, LogLevel, LoggingConfig, RetryConfig, TransportMode};
 use crate::error::{Error, Result};
+use crate::protocol::{
+    constant_time_eq, extract_protocol_version, DEFAULT_RETRY_COUNT, DEFAULT_RETRY_DELAY_MS,
+    DEFAULT_TIMEOUT_SECONDS, HEADER_LAST_EVENT_ID, HEADER_MCP_PROTOCOL_VERSION,
+    HEADER_MCP_SESSION_ID,
+};
 use crate::stdio::{read_message_from, write_message_to};
 use crate::transport::{build_transport, TransportEvent, TransportHandle};
 
-const DEFAULT_TIMEOUT_SECONDS: u64 = 30;
-const DEFAULT_RETRY_COUNT: usize = 3;
-const DEFAULT_RETRY_DELAY_MS: u64 = 1_000;
 const DEFAULT_IDLE_TIMEOUT_SECONDS: u64 = 1_800;
-const HEADER_MCP_SESSION_ID: &str = "MCP-Session-Id";
-const HEADER_MCP_PROTOCOL_VERSION: &str = "MCP-Protocol-Version";
-const HEADER_LAST_EVENT_ID: &str = "Last-Event-ID";
+const DEFAULT_MAX_SESSIONS: usize = 128;
 const GET_STREAM_CAPACITY: usize = 256;
 const SSE_REPLAY_HISTORY_LIMIT: usize = 256;
 const QUEUED_MESSAGE_LIMIT: usize = 1_024;
@@ -59,6 +58,7 @@ pub struct ServeConfig {
     pub auth: ServeAuthConfig,
     pub allow_origins: Vec<HeaderValue>,
     pub idle_timeout: Duration,
+    pub max_sessions: usize,
     pub logging: LoggingConfig,
     pub backend: ServeBackendConfig,
 }
@@ -66,6 +66,7 @@ pub struct ServeConfig {
 #[derive(Clone, Debug, Default)]
 pub struct ServeAuthConfig {
     pub bearer_token: Option<String>,
+    expected_authorization: Option<Vec<u8>>,
     pub required_headers: Vec<(HeaderName, HeaderValue)>,
 }
 
@@ -104,24 +105,58 @@ struct SessionRegistry {
 
 struct SessionRegistryInner {
     backend: ServeBackendConfig,
+    max_sessions: usize,
     sessions: RwLock<HashMap<String, Arc<SessionState>>>,
 }
 
+struct PendingState {
+    closed: bool,
+    requests: HashMap<String, PendingRequestTarget>,
+}
+
+struct SseDeliveryState {
+    next_event_sequence: u64,
+    next_get_stream_id: u64,
+    active_get_stream: Option<ActiveGetStream>,
+    replay_history: VecDeque<SseMessage>,
+    queued_messages: VecDeque<SseMessage>,
+}
+
+impl SseDeliveryState {
+    fn new() -> Self {
+        Self {
+            next_event_sequence: 1,
+            next_get_stream_id: 1,
+            active_get_stream: None,
+            replay_history: VecDeque::new(),
+            queued_messages: VecDeque::new(),
+        }
+    }
+
+    fn has_live_stream(&self) -> bool {
+        self.active_get_stream
+            .as_ref()
+            .is_some_and(|stream| !stream.sender.is_closed())
+    }
+}
+
+/// Session state for one MCP client connection.
+///
+/// Lock ordering when acquiring multiple synchronous mutexes:
+/// `pending_state` -> `delivery` -> `last_activity`.
+/// None of these synchronous mutexes are ever held across `.await`.
 struct SessionState {
     id: String,
     registry: SessionRegistry,
     backend: SessionBackend,
     protocol_version: RwLock<Option<String>>,
-    active_get_stream: Mutex<Option<ActiveGetStream>>,
-    replay_history: Mutex<VecDeque<SseMessage>>,
-    queued_messages: Mutex<VecDeque<SseMessage>>,
-    pending_requests: std::sync::Mutex<HashMap<String, PendingRequestTarget>>,
+    initialize_request_id: RwLock<Option<Value>>,
+    pending_state: std::sync::Mutex<PendingState>,
+    delivery: std::sync::Mutex<SseDeliveryState>,
     last_activity: std::sync::Mutex<Instant>,
     legacy_cleanup_task: Mutex<Option<JoinHandle<()>>>,
+    relay_tasks: Mutex<JoinSet<()>>,
     legacy_session: bool,
-    next_get_stream_id: AtomicU64,
-    next_event_sequence: AtomicU64,
-    closed: AtomicBool,
 }
 
 struct StdioSessionBackend {
@@ -153,6 +188,7 @@ struct SseMessage {
 }
 
 struct SseEventStream {
+    prefix: VecDeque<SseMessage>,
     inner: ReceiverStream<SseMessage>,
     drop_action: Option<SseDropAction>,
 }
@@ -160,6 +196,7 @@ struct SseEventStream {
 struct SseDropAction {
     sessions: SessionRegistry,
     session_id: String,
+    stream_id: u64,
 }
 
 struct ParsedSseEventId {
@@ -174,7 +211,7 @@ enum PendingRequestTarget {
 
 /// Owns the response channel for an HTTP request routed to the backend. Dropping it (the
 /// response arrived, the send failed, or the HTTP client disconnected) releases the request id
-/// so a later request can reuse it.
+/// so a later request can reuse it, and updates `last_activity`.
 struct PendingHttpRequest<'a> {
     session: &'a SessionState,
     id_key: String,
@@ -184,14 +221,45 @@ struct PendingHttpRequest<'a> {
 impl Drop for PendingHttpRequest<'_> {
     fn drop(&mut self) {
         drop(self.receiver.take());
-        let mut pending = self.session.pending_requests();
-        // Only remove our own entry; a closed sender means its receiver (ours) is gone.
-        if matches!(
-            pending.get(&self.id_key),
-            Some(PendingRequestTarget::Http(sender)) if sender.is_closed()
-        ) {
-            pending.remove(&self.id_key);
+        {
+            let mut pending = self.session.pending_state();
+            // Only remove our own entry; a closed sender means its receiver (ours) is gone.
+            if matches!(
+                pending.requests.get(&self.id_key),
+                Some(PendingRequestTarget::Http(sender)) if sender.is_closed()
+            ) {
+                pending.requests.remove(&self.id_key);
+            }
         }
+        self.session.touch();
+    }
+}
+
+/// RAII cleanup guard for an in-flight legacy SSE request sent over a relay backend.
+struct PendingSseRequest {
+    session: Arc<SessionState>,
+    id_key: String,
+    armed: bool,
+}
+
+impl PendingSseRequest {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingSseRequest {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut pending = self.session.pending_state();
+            if matches!(
+                pending.requests.get(&self.id_key),
+                Some(PendingRequestTarget::Sse)
+            ) {
+                pending.requests.remove(&self.id_key);
+            }
+        }
+        self.session.touch();
     }
 }
 
@@ -217,7 +285,7 @@ struct HealthResponse {
 
 #[derive(Debug)]
 enum JsonRpcMessageKind {
-    Request { method: String, id_key: String },
+    Request { method: String },
     Notification,
     Response,
 }
@@ -250,8 +318,13 @@ impl ServeConfig {
         ])?;
 
         let allow_origins = parse_header_values(&cli.allow_origins, "allow-origin")?;
+        let expected_authorization = cli
+            .auth_bearer_token
+            .as_ref()
+            .map(|token| format!("Bearer {token}").into_bytes());
         let auth = ServeAuthConfig {
             bearer_token: cli.auth_bearer_token,
+            expected_authorization,
             required_headers: parse_header_pairs(&cli.auth_headers)?,
         };
 
@@ -264,6 +337,13 @@ impl ServeConfig {
         if idle_timeout_seconds == 0 {
             return Err(Error::Message(
                 "serve idle timeout must be at least 1 second".to_string(),
+            ));
+        }
+
+        let max_sessions = cli.max_sessions.unwrap_or(DEFAULT_MAX_SESSIONS);
+        if max_sessions == 0 {
+            return Err(Error::Message(
+                "serve max sessions must be at least 1".to_string(),
             ));
         }
 
@@ -292,6 +372,7 @@ impl ServeConfig {
             auth,
             allow_origins,
             idle_timeout: Duration::from_secs(idle_timeout_seconds),
+            max_sessions,
             logging,
             backend,
         })
@@ -318,8 +399,13 @@ impl ServeBackendConfig {
 }
 
 impl SseEventStream {
-    fn new(receiver: mpsc::Receiver<SseMessage>, drop_action: Option<SseDropAction>) -> Self {
+    fn new(
+        prefix: VecDeque<SseMessage>,
+        receiver: mpsc::Receiver<SseMessage>,
+        drop_action: Option<SseDropAction>,
+    ) -> Self {
         Self {
+            prefix,
             inner: ReceiverStream::new(receiver),
             drop_action,
         }
@@ -331,18 +417,24 @@ impl tokio_stream::Stream for SseEventStream {
 
     fn poll_next(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
+        if let Some(message) = this.prefix.pop_front() {
+            return Poll::Ready(Some(Ok(sse_message_to_event(message))));
+        }
+
         match Pin::new(&mut this.inner).poll_next(context) {
-            Poll::Ready(Some(message)) => {
-                let mut event = Event::default().id(message.event_id);
-                if let Some(name) = message.event {
-                    event = event.event(name);
-                }
-                Poll::Ready(Some(Ok(event.data(message.data))))
-            }
+            Poll::Ready(Some(message)) => Poll::Ready(Some(Ok(sse_message_to_event(message)))),
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Pending => Poll::Pending,
         }
     }
+}
+
+fn sse_message_to_event(message: SseMessage) -> Event {
+    let mut event = Event::default().id(message.event_id);
+    if let Some(name) = message.event {
+        event = event.event(name);
+    }
+    event.data(message.data)
 }
 
 impl Drop for SseEventStream {
@@ -357,7 +449,7 @@ impl Drop for SseEventStream {
 
         handle.spawn(async move {
             if let Some(session) = action.sessions.get(&action.session_id).await {
-                session.schedule_legacy_cleanup().await;
+                session.on_stream_dropped(action.stream_id).await;
             }
         });
     }
@@ -411,13 +503,21 @@ impl HttpError {
             message: message.into(),
         }
     }
+
+    fn service_unavailable(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: message.into(),
+        }
+    }
 }
 
 impl SessionRegistry {
-    fn new(backend: ServeBackendConfig) -> Self {
+    fn new(backend: ServeBackendConfig, max_sessions: usize) -> Self {
         Self {
             inner: Arc::new(SessionRegistryInner {
                 backend,
+                max_sessions,
                 sessions: RwLock::new(HashMap::new()),
             }),
         }
@@ -433,6 +533,15 @@ impl SessionRegistry {
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
         Ok(format!("ferry-{hex}"))
+    }
+
+    async fn check_capacity(&self) -> std::result::Result<(), HttpError> {
+        if self.inner.sessions.read().await.len() >= self.inner.max_sessions {
+            return Err(HttpError::service_unavailable(
+                "maximum concurrent serve sessions reached",
+            ));
+        }
+        Ok(())
     }
 
     async fn spawn_session(
@@ -452,29 +561,55 @@ impl SessionRegistry {
         }
     }
 
-    async fn create_legacy_session(&self) -> Result<(String, Arc<SessionState>)> {
-        let session_id = self.next_session_id()?;
-        let session = self.spawn_session(session_id.clone(), true).await?;
-        self.inner
-            .sessions
-            .write()
+    async fn create_legacy_session(
+        &self,
+        endpoint_path: &str,
+    ) -> std::result::Result<(String, Arc<SessionState>), HttpError> {
+        self.check_capacity().await?;
+        let session_id = self.next_session_id().map_err(as_backend_error)?;
+        let session = self
+            .spawn_session(session_id.clone(), true)
             .await
-            .insert(session_id.clone(), Arc::clone(&session));
+            .map_err(as_backend_error)?;
+
+        // Queue the endpoint event before registering the session and opening the SSE stream
+        // so it is guaranteed to be delivered before any subsequent messages.
+        let endpoint = format!("{endpoint_path}?session_id={session_id}");
+        session
+            .queue_endpoint_message(endpoint)
+            .map_err(as_backend_error)?;
+
+        let mut sessions = self.inner.sessions.write().await;
+        if sessions.len() >= self.inner.max_sessions {
+            drop(sessions);
+            let _ = session.shutdown().await;
+            return Err(HttpError::service_unavailable(
+                "maximum concurrent serve sessions reached",
+            ));
+        }
+        sessions.insert(session_id.clone(), Arc::clone(&session));
         Ok((session_id, session))
     }
 
-    async fn initialize_session(&self, message: Value) -> Result<InitializeOutcome> {
-        let initialize_id = request_id(&message).ok_or_else(|| {
-            Error::InvalidResponse("initialize request was missing an id".to_string())
-        })?;
-        let session_id = self.next_session_id()?;
-        let session = self.spawn_session(session_id.clone(), false).await?;
+    async fn initialize_session(
+        &self,
+        message: Value,
+    ) -> std::result::Result<InitializeOutcome, HttpError> {
+        self.check_capacity().await?;
+        let initialize_id = request_id(&message)
+            .ok_or_else(|| HttpError::bad_request("initialize request was missing an id"))?;
+        let session_id = self.next_session_id().map_err(as_backend_error)?;
+        let session = self
+            .spawn_session(session_id.clone(), false)
+            .await
+            .map_err(as_backend_error)?;
+        *session.initialize_request_id.write().await = Some(initialize_id.clone());
 
         let response = match session.send_request(message).await {
             Ok(response) => response,
             Err(error) => {
                 let _ = session.shutdown().await;
-                return Err(error);
+                return Err(as_backend_error(error));
             }
         };
 
@@ -486,17 +621,21 @@ impl SessionRegistry {
             if response.get("error").is_some() {
                 return Ok(InitializeOutcome::Rejected(response));
             }
-            return Err(Error::InvalidResponse(
+            return Err(as_backend_error(Error::InvalidResponse(
                 "initialize response missing result.protocolVersion".to_string(),
-            ));
+            )));
         };
         *session.protocol_version.write().await = Some(protocol_version);
 
-        self.inner
-            .sessions
-            .write()
-            .await
-            .insert(session_id.clone(), session);
+        let mut sessions = self.inner.sessions.write().await;
+        if sessions.len() >= self.inner.max_sessions {
+            drop(sessions);
+            let _ = session.shutdown().await;
+            return Err(HttpError::service_unavailable(
+                "maximum concurrent serve sessions reached",
+            ));
+        }
+        sessions.insert(session_id.clone(), session);
 
         Ok(InitializeOutcome::Ready {
             session_id,
@@ -510,6 +649,19 @@ impl SessionRegistry {
 
     async fn remove(&self, session_id: &str) -> Option<Arc<SessionState>> {
         self.inner.sessions.write().await.remove(session_id)
+    }
+
+    async fn shutdown_all(&self) {
+        let sessions = {
+            let mut map = self.inner.sessions.write().await;
+            map.drain().map(|(_, session)| session).collect::<Vec<_>>()
+        };
+
+        for session in sessions {
+            if let Err(error) = session.shutdown().await {
+                warn!(session_id = %session.id, error = %error, "failed to shut down session during server stop");
+            }
+        }
     }
 
     /// Shuts down sessions that clients abandoned without a DELETE.
@@ -533,14 +685,13 @@ impl SessionRegistry {
                     .cloned()
                     .collect::<Vec<_>>();
                 for session in sessions {
-                    if !session.is_idle(idle_timeout).await {
+                    if !session.try_close_if_idle(idle_timeout) {
                         continue;
                     }
-                    if registry.remove(&session.id).await.is_some() {
-                        info!(session_id = %session.id, "shutting down idle session");
-                        if let Err(error) = session.shutdown().await {
-                            warn!(session_id = %session.id, error = %error, "failed to shut down idle session");
-                        }
+                    registry.remove(&session.id).await;
+                    info!(session_id = %session.id, "shutting down idle session");
+                    if let Err(error) = session.finalize_shutdown(true).await {
+                        warn!(session_id = %session.id, error = %error, "failed to shut down idle session");
                     }
                 }
             }
@@ -591,16 +742,16 @@ impl SessionState {
                 child: Mutex::new(child),
             })),
             protocol_version: RwLock::new(None),
-            active_get_stream: Mutex::new(None),
-            replay_history: Mutex::new(VecDeque::new()),
-            queued_messages: Mutex::new(VecDeque::new()),
-            pending_requests: std::sync::Mutex::new(HashMap::new()),
+            initialize_request_id: RwLock::new(None),
+            pending_state: std::sync::Mutex::new(PendingState {
+                closed: false,
+                requests: HashMap::new(),
+            }),
+            delivery: std::sync::Mutex::new(SseDeliveryState::new()),
             last_activity: std::sync::Mutex::new(Instant::now()),
             legacy_cleanup_task: Mutex::new(None),
+            relay_tasks: Mutex::new(JoinSet::new()),
             legacy_session,
-            next_get_stream_id: AtomicU64::new(1),
-            next_event_sequence: AtomicU64::new(1),
-            closed: AtomicBool::new(false),
         });
 
         session.start_stdio_tasks(stdout, stderr);
@@ -622,16 +773,16 @@ impl SessionState {
             registry,
             backend: SessionBackend::Relay(RelaySessionBackend { transport }),
             protocol_version: RwLock::new(None),
-            active_get_stream: Mutex::new(None),
-            replay_history: Mutex::new(VecDeque::new()),
-            queued_messages: Mutex::new(VecDeque::new()),
-            pending_requests: std::sync::Mutex::new(HashMap::new()),
+            initialize_request_id: RwLock::new(None),
+            pending_state: std::sync::Mutex::new(PendingState {
+                closed: false,
+                requests: HashMap::new(),
+            }),
+            delivery: std::sync::Mutex::new(SseDeliveryState::new()),
             last_activity: std::sync::Mutex::new(Instant::now()),
             legacy_cleanup_task: Mutex::new(None),
+            relay_tasks: Mutex::new(JoinSet::new()),
             legacy_session,
-            next_get_stream_id: AtomicU64::new(1),
-            next_event_sequence: AtomicU64::new(1),
-            closed: AtomicBool::new(false),
         });
 
         session.start_relay_tasks(receiver);
@@ -643,12 +794,16 @@ impl SessionState {
         stdout: tokio::process::ChildStdout,
         stderr: tokio::process::ChildStderr,
     ) {
-        let session = Arc::clone(self);
+        // Use a Weak reference so dropping the registry never leaks a child process cycle.
+        let session = Arc::downgrade(self);
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
             loop {
                 match read_message_from(&mut reader).await {
                     Ok(Some(message)) => {
+                        let Some(session) = Weak::upgrade(&session) else {
+                            break;
+                        };
                         if let Err(error) = session.handle_backend_message(message).await {
                             error!(session_id = %session.id, error = %error, "failed to route backend message");
                             session.fail(error).await;
@@ -656,15 +811,19 @@ impl SessionState {
                         }
                     }
                     Ok(None) => {
-                        session
-                            .fail(Error::Message(
-                                "stdio backend closed stdout unexpectedly".to_string(),
-                            ))
-                            .await;
+                        if let Some(session) = Weak::upgrade(&session) {
+                            session
+                                .fail(Error::Message(
+                                    "stdio backend closed stdout unexpectedly".to_string(),
+                                ))
+                                .await;
+                        }
                         break;
                     }
                     Err(error) => {
-                        session.fail(error).await;
+                        if let Some(session) = Weak::upgrade(&session) {
+                            session.fail(error).await;
+                        }
                         break;
                     }
                 }
@@ -714,6 +873,77 @@ impl SessionState {
         });
     }
 
+    fn pending_state(&self) -> MutexGuard<'_, PendingState> {
+        self.pending_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn delivery(&self) -> MutexGuard<'_, SseDeliveryState> {
+        self.delivery.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn is_closed(&self) -> bool {
+        self.pending_state().closed
+    }
+
+    fn touch(&self) {
+        *self
+            .last_activity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Instant::now();
+    }
+
+    /// Atomically checks idle conditions under `pending_state -> delivery -> last_activity`
+    /// and marks the session closed if idle, eliminating any TOCTOU window with new requests
+    /// or newly opened SSE streams.
+    fn try_close_if_idle(&self, idle_timeout: Duration) -> bool {
+        let mut pending = self.pending_state();
+        if pending.closed || !pending.requests.is_empty() {
+            return false;
+        }
+        let delivery = self.delivery();
+        if delivery.has_live_stream() {
+            return false;
+        }
+        let last_activity = *self
+            .last_activity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if last_activity.elapsed() < idle_timeout {
+            return false;
+        }
+
+        pending.closed = true;
+        true
+    }
+
+    /// Atomically marks a legacy session closed if it still has no live SSE stream.
+    fn try_close_if_no_active_stream(&self) -> bool {
+        let mut pending = self.pending_state();
+        if pending.closed {
+            return false;
+        }
+        let delivery = self.delivery();
+        if delivery.has_live_stream() {
+            return false;
+        }
+        pending.closed = true;
+        true
+    }
+
+    fn insert_pending_request(&self, id_key: String, target: PendingRequestTarget) -> Result<()> {
+        let mut pending = self.pending_state();
+        if pending.closed {
+            return Err(Error::Shutdown);
+        }
+        if pending.requests.contains_key(&id_key) {
+            return Err(Error::DuplicateRequestId(id_key));
+        }
+        pending.requests.insert(id_key, target);
+        Ok(())
+    }
+
     async fn send_request(&self, message: Value) -> Result<Value> {
         let id = request_id(&message)
             .ok_or_else(|| Error::Message("request is missing a JSON-RPC id".to_string()))?;
@@ -745,143 +975,142 @@ impl SessionState {
         }
     }
 
-    async fn send_request_to_stream(&self, message: Value) -> Result<()> {
+    async fn send_request_to_stream(self: &Arc<Self>, message: Value) -> Result<()> {
         let id = request_id(&message)
             .ok_or_else(|| Error::Message("request is missing a JSON-RPC id".to_string()))?;
         let id_key = jsonrpc_id_key(&id)?;
         self.insert_pending_request(id_key.clone(), PendingRequestTarget::Sse)?;
 
-        let direct_response = match self.backend.send(&message).await {
-            Ok(response) => response,
-            Err(error) => {
-                self.pending_requests().remove(&id_key);
-                return Err(error);
+        match &self.backend {
+            SessionBackend::Stdio(stdio) => {
+                let mut guard = PendingSseRequest {
+                    session: Arc::clone(self),
+                    id_key,
+                    armed: true,
+                };
+                stdio.send(&message).await?;
+                // Request successfully written to child stdin; response will arrive on stdout.
+                guard.disarm();
+                Ok(())
             }
-        };
-
-        if let Some(response) = direct_response {
-            self.pending_requests().remove(&id_key);
-            self.record_protocol_version_from_message(&response).await;
-            self.queue_backend_message(response).await?;
+            SessionBackend::Relay(_) => {
+                // Spawn relay requests asynchronously so legacy `POST /messages` returns
+                // `202 Accepted` immediately without timing out on slow upstream tool calls.
+                let session = Arc::clone(self);
+                let mut tasks = self.relay_tasks.lock().await;
+                while tasks.try_join_next().is_some() {}
+                tasks.spawn(async move {
+                    let mut guard = PendingSseRequest {
+                        session: Arc::clone(&session),
+                        id_key: id_key.clone(),
+                        armed: true,
+                    };
+                    match session.backend.send(&message).await {
+                        Ok(Some(response)) => {
+                            {
+                                let mut pending = session.pending_state();
+                                pending.requests.remove(&id_key);
+                            }
+                            guard.disarm();
+                            session.record_protocol_version_from_message(&response).await;
+                            if let Err(error) = session.queue_backend_message(response) {
+                                warn!(session_id = %session.id, error = %error, "failed to queue relay response");
+                            }
+                        }
+                        Ok(None) => {
+                            // Response will arrive via relay's async event channel.
+                            guard.disarm();
+                        }
+                        Err(error) => {
+                            warn!(session_id = %session.id, error = %error, "legacy relay request failed");
+                            let error_response = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {
+                                    "code": -32603,
+                                    "message": format!("ferry: {error}"),
+                                }
+                            });
+                            let _ = session.queue_backend_message(error_response);
+                        }
+                    }
+                });
+                Ok(())
+            }
         }
-
-        Ok(())
-    }
-
-    fn pending_requests(&self) -> MutexGuard<'_, HashMap<String, PendingRequestTarget>> {
-        self.pending_requests
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn touch(&self) {
-        *self
-            .last_activity
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Instant::now();
-    }
-
-    async fn is_idle(&self, idle_timeout: Duration) -> bool {
-        let last_activity = *self
-            .last_activity
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if last_activity.elapsed() < idle_timeout || !self.pending_requests().is_empty() {
-            return false;
-        }
-
-        let stream_open = self
-            .active_get_stream
-            .lock()
-            .await
-            .as_ref()
-            .is_some_and(|stream| !stream.sender.is_closed());
-        !stream_open
-    }
-
-    fn insert_pending_request(&self, id_key: String, target: PendingRequestTarget) -> Result<()> {
-        let mut pending = self.pending_requests();
-        if pending.contains_key(&id_key) {
-            return Err(Error::Message(format!(
-                "request id {id_key} is already outstanding for this session"
-            )));
-        }
-        pending.insert(id_key, target);
-        Ok(())
-    }
-
-    fn has_outstanding_request(&self, id_key: &str) -> bool {
-        self.pending_requests().contains_key(id_key)
     }
 
     async fn send_oneway(&self, message: Value) -> Result<()> {
-        self.backend.send(&message).await.map(|_| ())
+        if self.is_closed() {
+            return Err(Error::Shutdown);
+        }
+        let result = self.backend.send(&message).await.map(|_| ());
+        self.touch();
+        result
     }
 
+    /// Atomically snapshots replay/queued messages into a prefix buffer and installs a fresh
+    /// live SSE channel, preventing deadlocks, duplicate delivery, and out-of-order events.
     async fn open_get_stream(
         &self,
         replay_after_sequence: Option<u64>,
-    ) -> (mpsc::Receiver<SseMessage>, bool) {
+    ) -> Result<(u64, VecDeque<SseMessage>, mpsc::Receiver<SseMessage>, bool)> {
         self.cancel_legacy_cleanup().await;
 
-        let stream_id = self.next_get_stream_id.fetch_add(1, Ordering::SeqCst);
-        let (sender, receiver) = mpsc::channel(GET_STREAM_CAPACITY);
-        let replaced = {
-            let mut active = self.active_get_stream.lock().await;
-            active
-                .replace(ActiveGetStream {
-                    stream_id,
-                    sender: sender.clone(),
-                })
-                .is_some()
-        };
+        let pending = self.pending_state();
+        if pending.closed {
+            return Err(Error::Shutdown);
+        }
+        let mut delivery = self.delivery();
 
-        let queued_messages = if let Some(after_sequence) = replay_after_sequence {
-            let replay_messages = {
-                let history = self.replay_history.lock().await;
-                history
-                    .iter()
-                    .filter(|message| message.event_sequence > after_sequence)
-                    .cloned()
-                    .collect::<Vec<_>>()
-            };
+        let stream_id = delivery.next_get_stream_id;
+        delivery.next_get_stream_id = delivery.next_get_stream_id.wrapping_add(1);
+
+        let prefix = if let Some(after_sequence) = replay_after_sequence {
+            let replay_messages = delivery
+                .replay_history
+                .iter()
+                .filter(|message| message.event_sequence > after_sequence)
+                .cloned()
+                .collect::<VecDeque<_>>();
             if !replay_messages.is_empty() {
                 let replayed_sequences = replay_messages
                     .iter()
                     .map(|message| message.event_sequence)
                     .collect::<BTreeSet<_>>();
-                self.queued_messages
-                    .lock()
-                    .await
+                delivery
+                    .queued_messages
                     .retain(|message| !replayed_sequences.contains(&message.event_sequence));
             }
             replay_messages
         } else {
-            let mut queued = self.queued_messages.lock().await;
-            queued.drain(..).collect::<Vec<_>>()
+            delivery.queued_messages.drain(..).collect::<VecDeque<_>>()
         };
 
-        for message in queued_messages {
-            if sender.send(message.clone()).await.is_err() {
-                self.queued_messages.lock().await.push_front(message);
-                break;
-            }
-        }
+        let (sender, receiver) = mpsc::channel(GET_STREAM_CAPACITY);
+        let replaced = delivery
+            .active_get_stream
+            .replace(ActiveGetStream { stream_id, sender })
+            .is_some();
+        drop(delivery);
+        drop(pending);
 
-        (receiver, replaced)
+        Ok((stream_id, prefix, receiver, replaced))
     }
 
-    async fn queue_backend_message(&self, message: Value) -> Result<()> {
+    fn queue_backend_message(&self, message: Value) -> Result<()> {
         self.queue_sse_message(None, serde_json::to_string(&message)?)
-            .await
     }
 
-    async fn queue_endpoint_message(&self, endpoint: String) -> Result<()> {
-        self.queue_sse_message(Some("endpoint"), endpoint).await
+    fn queue_endpoint_message(&self, endpoint: String) -> Result<()> {
+        self.queue_sse_message(Some("endpoint"), endpoint)
     }
 
-    async fn queue_sse_message(&self, event: Option<&str>, data: String) -> Result<()> {
-        let event_sequence = self.next_event_sequence.fetch_add(1, Ordering::SeqCst);
+    fn queue_sse_message(&self, event: Option<&str>, data: String) -> Result<()> {
+        let mut delivery = self.delivery();
+        let event_sequence = delivery.next_event_sequence;
+        delivery.next_event_sequence = delivery.next_event_sequence.wrapping_add(1);
+
         let queued = SseMessage {
             event_id: format_sse_event_id(&self.id, event_sequence),
             event_sequence,
@@ -889,40 +1118,36 @@ impl SessionState {
             data,
         };
 
-        {
-            let mut history = self.replay_history.lock().await;
-            history.push_back(queued.clone());
-            while history.len() > SSE_REPLAY_HISTORY_LIMIT {
-                history.pop_front();
+        delivery.replay_history.push_back(queued.clone());
+        while delivery.replay_history.len() > SSE_REPLAY_HISTORY_LIMIT {
+            delivery.replay_history.pop_front();
+        }
+
+        if let Some(active) = delivery.active_get_stream.as_ref() {
+            match active.sender.try_send(queued.clone()) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    delivery.active_get_stream.take();
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    warn!(
+                        session_id = %self.id,
+                        "client SSE stream buffer full, disconnecting slow consumer for Last-Event-ID resume"
+                    );
+                    delivery.active_get_stream.take();
+                }
             }
         }
 
-        let active = { self.active_get_stream.lock().await.clone() };
-        if let Some(active) = active {
-            if active.sender.send(queued.clone()).await.is_ok() {
-                return Ok(());
-            }
-
-            let mut current = self.active_get_stream.lock().await;
-            if current
-                .as_ref()
-                .map(|stream| stream.stream_id == active.stream_id)
-                .unwrap_or(false)
-            {
-                current.take();
-            }
-        }
-
-        let mut queued_messages = self.queued_messages.lock().await;
-        if queued_messages.len() >= QUEUED_MESSAGE_LIMIT {
-            queued_messages.pop_front();
+        if delivery.queued_messages.len() >= QUEUED_MESSAGE_LIMIT {
+            delivery.queued_messages.pop_front();
             warn!(
                 session_id = %self.id,
                 limit = QUEUED_MESSAGE_LIMIT,
                 "no client stream is open, dropping the oldest queued server message"
             );
         }
-        queued_messages.push_back(queued);
+        delivery.queued_messages.push_back(queued);
         Ok(())
     }
 
@@ -931,26 +1156,37 @@ impl SessionState {
 
         if let Some(id) = response_id(&message) {
             let key = jsonrpc_id_key(&id)?;
-            let pending = self.pending_requests().remove(&key);
+            let pending = self.pending_state().requests.remove(&key);
             if let Some(target) = pending {
+                self.touch();
                 match target {
                     PendingRequestTarget::Http(sender) => {
                         let _ = sender.send(Ok(message));
                     }
                     PendingRequestTarget::Sse => {
-                        self.queue_backend_message(message).await?;
+                        self.queue_backend_message(message)?;
                     }
                 }
                 return Ok(());
             }
         }
 
-        self.queue_backend_message(message).await
+        self.queue_backend_message(message)
     }
 
     async fn record_protocol_version_from_message(&self, message: &Value) {
-        if let Some(protocol_version) = extract_protocol_version(message, None) {
+        let expected_id = self.initialize_request_id.read().await.clone();
+        let Some(expected_id) = expected_id else {
+            return;
+        };
+        if let Some(protocol_version) = extract_protocol_version(message, Some(&expected_id)) {
             *self.protocol_version.write().await = Some(protocol_version);
+            *self.initialize_request_id.write().await = None;
+        } else if response_id(message).as_ref() == Some(&expected_id)
+            && message.get("error").is_some()
+        {
+            // Allow a legacy client to retry `initialize` after a rejected attempt.
+            *self.initialize_request_id.write().await = None;
         }
     }
 
@@ -960,8 +1196,26 @@ impl SessionState {
         }
     }
 
-    async fn schedule_legacy_cleanup(&self) {
-        if !self.legacy_session || self.closed.load(Ordering::SeqCst) {
+    /// Invoked when an `SseEventStream` is dropped. Only clears `active_get_stream` and
+    /// schedules legacy cleanup if this exact `stream_id` was the active stream (never when
+    /// a newer stream has already replaced it).
+    async fn on_stream_dropped(&self, dropped_stream_id: u64) {
+        self.touch();
+
+        let should_schedule_legacy_cleanup = {
+            let pending = self.pending_state();
+            let mut delivery = self.delivery();
+            if delivery
+                .active_get_stream
+                .as_ref()
+                .is_some_and(|active| active.stream_id == dropped_stream_id)
+            {
+                delivery.active_get_stream.take();
+            }
+            self.legacy_session && !pending.closed && !delivery.has_live_stream()
+        };
+
+        if !should_schedule_legacy_cleanup {
             return;
         }
 
@@ -974,26 +1228,36 @@ impl SessionState {
         let session_id = self.id.clone();
         *cleanup_task = Some(tokio::spawn(async move {
             sleep(LEGACY_SESSION_RECONNECT_GRACE).await;
-            if let Some(session) = registry.remove(&session_id).await {
-                if let Err(error) = session.shutdown_for_cleanup().await {
-                    warn!(session_id = %session_id, error = %error, "failed to shut down expired legacy SSE session");
-                }
+            let Some(session) = registry.get(&session_id).await else {
+                return;
+            };
+            if !session.try_close_if_no_active_stream() {
+                return;
+            }
+            registry.remove(&session_id).await;
+            if let Err(error) = session.finalize_shutdown(false).await {
+                warn!(session_id = %session_id, error = %error, "failed to shut down expired legacy SSE session");
             }
         }));
     }
 
     async fn fail(&self, error: Error) {
-        if self.closed.swap(true, Ordering::SeqCst) {
-            return;
-        }
+        let pending = {
+            let mut state = self.pending_state();
+            if state.closed {
+                return;
+            }
+            state.closed = true;
+            state.requests.drain().collect::<Vec<_>>()
+        };
 
         error!(session_id = %self.id, error = %error, "session backend failed");
 
         self.registry.remove(&self.id).await;
         self.cancel_legacy_cleanup().await;
-        self.active_get_stream.lock().await.take();
+        self.relay_tasks.lock().await.abort_all();
+        self.delivery().active_get_stream.take();
 
-        let pending = self.pending_requests().drain().collect::<Vec<_>>();
         for (_, target) in pending {
             if let PendingRequestTarget::Http(sender) = target {
                 let _ = sender.send(Err(Error::Message(format!(
@@ -1009,26 +1273,32 @@ impl SessionState {
     }
 
     async fn shutdown(&self) -> Result<()> {
-        self.shutdown_inner(true).await
-    }
-
-    async fn shutdown_for_cleanup(&self) -> Result<()> {
-        self.shutdown_inner(false).await
-    }
-
-    async fn shutdown_inner(&self, cancel_cleanup_task: bool) -> Result<()> {
-        if self.closed.swap(true, Ordering::SeqCst) {
+        let already_closed = {
+            let mut state = self.pending_state();
+            if state.closed {
+                true
+            } else {
+                state.closed = true;
+                false
+            }
+        };
+        if already_closed {
             return Ok(());
         }
 
+        self.finalize_shutdown(true).await
+    }
+
+    async fn finalize_shutdown(&self, cancel_cleanup_task: bool) -> Result<()> {
         if cancel_cleanup_task {
             self.cancel_legacy_cleanup().await;
         } else {
             self.legacy_cleanup_task.lock().await.take();
         }
-        self.active_get_stream.lock().await.take();
+        self.relay_tasks.lock().await.abort_all();
+        self.delivery().active_get_stream.take();
 
-        let pending = self.pending_requests().drain().collect::<Vec<_>>();
+        let pending = self.pending_state().requests.drain().collect::<Vec<_>>();
         for (_, target) in pending {
             if let PendingRequestTarget::Http(sender) = target {
                 let _ = sender.send(Err(Error::Shutdown));
@@ -1048,7 +1318,7 @@ impl StdioSessionBackend {
     async fn shutdown(&self) -> Result<()> {
         {
             let mut writer = self.writer.lock().await;
-            writer.shutdown().await?;
+            let _ = writer.shutdown().await;
         }
 
         let mut child = self.child.lock().await;
@@ -1124,17 +1394,30 @@ where
         "serve mode listening"
     );
 
-    axum::serve(listener, build_app(config).into_make_service())
-        .with_graceful_shutdown(shutdown)
+    let (app, sessions) = build_app_with_registry(config);
+    let graceful = async move {
+        shutdown.await;
+        // Close all active SSE streams and shut down backends so axum's graceful shutdown
+        // does not hang waiting for open GET streams.
+        sessions.shutdown_all().await;
+    };
+
+    axum::serve(listener, app.into_make_service())
+        .with_graceful_shutdown(graceful)
         .await
         .map_err(|error| Error::Message(format!("serve mode failed: {error}")))
 }
 
+#[cfg(test)]
 fn build_app(config: ServeConfig) -> Router {
-    let sessions = SessionRegistry::new(config.backend.clone());
+    build_app_with_registry(config).0
+}
+
+fn build_app_with_registry(config: ServeConfig) -> (Router, SessionRegistry) {
+    let sessions = SessionRegistry::new(config.backend.clone(), config.max_sessions);
     sessions.spawn_idle_reaper(config.idle_timeout);
     let state = AppState {
-        sessions,
+        sessions: sessions.clone(),
         config: Arc::new(config),
     };
 
@@ -1157,10 +1440,12 @@ fn build_app(config: ServeConfig) -> Router {
             enforce_access,
         ));
 
-    Router::new()
+    let router = Router::new()
         .merge(protected_routes)
         .route(&state.config.health_path, get(health_handler))
-        .with_state(state)
+        .with_state(state);
+
+    (router, sessions)
 }
 
 async fn health_handler(State(state): State<AppState>) -> Json<HealthResponse> {
@@ -1193,6 +1478,7 @@ async fn post_mcp_handler(
                 .sessions
                 .get(&session_id)
                 .await
+                .filter(|session| !session.legacy_session)
                 .ok_or_else(|| HttpError::not_found("unknown MCP session"))?;
             validate_protocol_version_header(&session, &headers).await?;
             session.touch();
@@ -1207,12 +1493,7 @@ async fn post_mcp_handler(
             }
 
             match message_kind {
-                JsonRpcMessageKind::Request { id_key, .. } => {
-                    if session.has_outstanding_request(&id_key) {
-                        return Err(HttpError::conflict(
-                            "request id is already outstanding for this session",
-                        ));
-                    }
+                JsonRpcMessageKind::Request { .. } => {
                     let response = session
                         .send_request(message)
                         .await
@@ -1235,11 +1516,7 @@ async fn post_mcp_handler(
         }
         None => match message_kind {
             JsonRpcMessageKind::Request { method, .. } if method == "initialize" => {
-                let outcome = state
-                    .sessions
-                    .initialize_session(message)
-                    .await
-                    .map_err(as_backend_error)?;
+                let outcome = state.sessions.initialize_session(message).await?;
                 let (session_id, response) = match outcome {
                     InitializeOutcome::Ready {
                         session_id,
@@ -1282,6 +1559,7 @@ async fn get_mcp_handler(
         .sessions
         .get(&session_id)
         .await
+        .filter(|session| !session.legacy_session)
         .ok_or_else(|| HttpError::not_found("unknown MCP session"))?;
     validate_protocol_version_header(&session, &headers).await?;
     session.touch();
@@ -1299,7 +1577,10 @@ async fn get_mcp_handler(
         None => None,
     };
 
-    let (receiver, replaced) = session.open_get_stream(replay_after_sequence).await;
+    let (stream_id, prefix, receiver, replaced) = session
+        .open_get_stream(replay_after_sequence)
+        .await
+        .map_err(as_backend_error)?;
     if replaced {
         info!(
             session_id = %session.id,
@@ -1307,7 +1588,15 @@ async fn get_mcp_handler(
         );
     }
 
-    Ok(sse_response(receiver, None))
+    Ok(sse_response(
+        prefix,
+        receiver,
+        Some(SseDropAction {
+            sessions: state.sessions.clone(),
+            session_id,
+            stream_id,
+        }),
+    ))
 }
 
 async fn delete_mcp_handler(
@@ -1318,11 +1607,15 @@ async fn delete_mcp_handler(
         .ok_or_else(|| HttpError::bad_request("DELETE /mcp requires MCP-Session-Id"))?;
     let session = state
         .sessions
-        .remove(&session_id)
+        .get(&session_id)
         .await
+        .filter(|session| !session.legacy_session)
         .ok_or_else(|| HttpError::not_found("unknown MCP session"))?;
+    validate_protocol_version_header(&session, &headers).await?;
 
-    session.shutdown().await.map_err(as_backend_error)?;
+    if let Some(session) = state.sessions.remove(&session_id).await {
+        session.shutdown().await.map_err(as_backend_error)?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1334,9 +1627,7 @@ async fn get_legacy_sse_handler(
     HttpError,
 > {
     let last_event_id = header_value(&headers, HEADER_LAST_EVENT_ID);
-    let (session_id, session, replay_after_sequence, created_session) = match last_event_id
-        .as_deref()
-    {
+    let (session_id, session, replay_after_sequence) = match last_event_id.as_deref() {
         Some(last_event_id) => {
             let parsed = parse_sse_event_id(last_event_id)
                 .ok_or_else(|| HttpError::bad_request("invalid Last-Event-ID header"))?;
@@ -1344,21 +1635,24 @@ async fn get_legacy_sse_handler(
                 .sessions
                 .get(&parsed.session_id)
                 .await
+                .filter(|session| session.legacy_session)
                 .ok_or_else(|| HttpError::not_found("unknown legacy session for Last-Event-ID"))?;
-            (parsed.session_id, session, Some(parsed.sequence), false)
+            (parsed.session_id, session, Some(parsed.sequence))
         }
         None => {
             let (session_id, session) = state
                 .sessions
-                .create_legacy_session()
-                .await
-                .map_err(as_backend_error)?;
-            (session_id, session, None, true)
+                .create_legacy_session(&state.config.legacy_messages_path)
+                .await?;
+            (session_id, session, None)
         }
     };
 
     session.touch();
-    let (receiver, replaced) = session.open_get_stream(replay_after_sequence).await;
+    let (stream_id, prefix, receiver, replaced) = session
+        .open_get_stream(replay_after_sequence)
+        .await
+        .map_err(as_backend_error)?;
     if replaced {
         info!(
             session_id = %session.id,
@@ -1366,22 +1660,13 @@ async fn get_legacy_sse_handler(
         );
     }
 
-    if created_session {
-        let endpoint = format!(
-            "{}?session_id={session_id}",
-            state.config.legacy_messages_path
-        );
-        session
-            .queue_endpoint_message(endpoint)
-            .await
-            .map_err(as_backend_error)?;
-    }
-
     Ok(sse_response(
+        prefix,
         receiver,
         Some(SseDropAction {
             sessions: state.sessions.clone(),
             session_id,
+            stream_id,
         }),
     ))
 }
@@ -1401,26 +1686,42 @@ async fn post_legacy_messages_handler(
         .sessions
         .get(&query.session_id)
         .await
+        .filter(|session| session.legacy_session)
         .ok_or_else(|| HttpError::not_found("unknown MCP session"))?;
     session.touch();
     let initialized = session.protocol_version.read().await.is_some();
     let message_kind = classify_message(&message)?;
 
     match message_kind {
-        JsonRpcMessageKind::Request { method, id_key } => {
-            if initialized && method == "initialize" {
-                return Err(HttpError::bad_request(
-                    "initialize cannot be sent on an existing session",
-                ));
+        JsonRpcMessageKind::Request { method, .. } => {
+            if method == "initialize" {
+                if initialized {
+                    return Err(HttpError::bad_request(
+                        "initialize cannot be sent on an existing session",
+                    ));
+                }
+                let init_id = request_id(&message).ok_or_else(|| {
+                    HttpError::bad_request("initialize request was missing an id")
+                })?;
+                let mut guard = session.initialize_request_id.write().await;
+                if guard.is_some() {
+                    return Err(HttpError::conflict(
+                        "initialize request is already in progress for this session",
+                    ));
+                }
+                *guard = Some(init_id);
+                drop(guard);
+
+                if let Err(error) = session.send_request_to_stream(message).await {
+                    *session.initialize_request_id.write().await = None;
+                    return Err(as_backend_error(error));
+                }
+                return Ok(StatusCode::ACCEPTED);
             }
-            if !initialized && method != "initialize" {
+
+            if !initialized {
                 return Err(HttpError::bad_request(
                     "legacy sessions must start with an initialize request",
-                ));
-            }
-            if session.has_outstanding_request(&id_key) {
-                return Err(HttpError::conflict(
-                    "request id is already outstanding for this session",
                 ));
             }
 
@@ -1446,10 +1747,11 @@ async fn post_legacy_messages_handler(
 }
 
 fn sse_response(
+    prefix: VecDeque<SseMessage>,
     receiver: mpsc::Receiver<SseMessage>,
     drop_action: Option<SseDropAction>,
 ) -> Sse<impl tokio_stream::Stream<Item = std::result::Result<Event, Infallible>>> {
-    Sse::new(SseEventStream::new(receiver, drop_action)).keep_alive(KeepAlive::default())
+    Sse::new(SseEventStream::new(prefix, receiver, drop_action)).keep_alive(KeepAlive::default())
 }
 
 async fn enforce_access(
@@ -1471,20 +1773,23 @@ async fn enforce_access(
 }
 
 fn authorized(headers: &HeaderMap, auth: &ServeAuthConfig) -> bool {
-    if let Some(token) = &auth.bearer_token {
-        let expected = format!("Bearer {token}");
-        let actual = headers
-            .get(AUTHORIZATION)
-            .and_then(|value| value.to_str().ok());
-        if actual != Some(expected.as_str()) {
+    if let Some(expected) = &auth.expected_authorization {
+        let mut values = headers.get_all(AUTHORIZATION).iter();
+        let Some(actual) = values.next() else {
+            return false;
+        };
+        if values.next().is_some() || !constant_time_eq(actual.as_bytes(), expected) {
             return false;
         }
     }
 
-    for (name, value) in &auth.required_headers {
-        match headers.get(name) {
-            Some(actual) if actual == value => {}
-            _ => return false,
+    for (name, expected) in &auth.required_headers {
+        let mut values = headers.get_all(name).iter();
+        let Some(actual) = values.next() else {
+            return false;
+        };
+        if values.next().is_some() || !constant_time_eq(actual.as_bytes(), expected.as_bytes()) {
+            return false;
         }
     }
 
@@ -1514,6 +1819,12 @@ fn parse_stdio_backend(cli: ServeStdioCli) -> Result<ServeStdioConfig> {
 fn parse_relay_backend(cli: ServeRelayCli) -> Result<ServeRelayConfig> {
     let url =
         Url::parse(&cli.url).map_err(|error| Error::Message(format!("invalid URL: {error}")))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(Error::Message(format!(
+            "unsupported relay URL scheme '{}', expected http or https",
+            url.scheme()
+        )));
+    }
     let timeout_seconds = cli.timeout.unwrap_or(DEFAULT_TIMEOUT_SECONDS);
     if timeout_seconds == 0 {
         return Err(Error::InvalidTimeout(timeout_seconds));
@@ -1590,12 +1901,14 @@ fn parse_header_pairs(values: &[String]) -> Result<Vec<(HeaderName, HeaderValue)
     for value in values {
         let (name, value) = value
             .split_once('=')
-            .ok_or_else(|| Error::InvalidHeader(value.clone()))?;
+            .ok_or_else(|| Error::InvalidHeader("expected NAME=VALUE".to_string()))?;
         if name.trim().is_empty() {
-            return Err(Error::InvalidHeader(value.to_string()));
+            return Err(Error::InvalidHeader(
+                "header name cannot be empty".to_string(),
+            ));
         }
 
-        let canonical_name = name.trim().replace('_', "-").to_ascii_lowercase();
+        let canonical_name = name.trim().to_ascii_lowercase();
         headers.push((
             HeaderName::from_bytes(canonical_name.as_bytes())?,
             HeaderValue::from_str(value)?,
@@ -1669,11 +1982,13 @@ fn classify_message(message: &Value) -> std::result::Result<JsonRpcMessageKind, 
 
     match object.get("method").and_then(Value::as_str) {
         Some(method) => match object.get("id") {
-            Some(id) => Ok(JsonRpcMessageKind::Request {
-                method: method.to_string(),
-                id_key: jsonrpc_id_key(id)
-                    .map_err(|error| HttpError::bad_request(error.to_string()))?,
-            }),
+            Some(id) => {
+                let _ = jsonrpc_id_key(id)
+                    .map_err(|error| HttpError::bad_request(error.to_string()))?;
+                Ok(JsonRpcMessageKind::Request {
+                    method: method.to_string(),
+                })
+            }
             None => Ok(JsonRpcMessageKind::Notification),
         },
         None => match object.get("id") {
@@ -1715,34 +2030,13 @@ fn jsonrpc_id_key(id: &Value) -> Result<String> {
     serde_json::to_string(id).map_err(Into::into)
 }
 
-fn extract_protocol_version(value: &Value, expected_id: Option<&Value>) -> Option<String> {
-    if let Some(values) = value.as_array() {
-        for entry in values {
-            if let Some(version) = extract_protocol_version(entry, expected_id) {
-                return Some(version);
-            }
-        }
-        return None;
-    }
-
-    let object = value.as_object()?;
-    if let Some(expected_id) = expected_id {
-        let actual_id = object.get("id")?;
-        if actual_id != expected_id {
-            return None;
-        }
-    }
-
-    object
-        .get("result")
-        .and_then(Value::as_object)
-        .and_then(|result| result.get("protocolVersion"))
-        .and_then(Value::as_str)
-        .map(ToString::to_string)
-}
-
 fn as_backend_error(error: Error) -> HttpError {
-    HttpError::bad_gateway(format!("backend error: {error}"))
+    match error {
+        Error::DuplicateRequestId(id) => HttpError::conflict(format!(
+            "request id {id} is already outstanding for this session"
+        )),
+        other => HttpError::bad_gateway(format!("backend error: {other}")),
+    }
 }
 
 #[cfg(test)]
@@ -1753,7 +2047,7 @@ mod tests {
     use serde_json::json;
 
     use crate::cli::{ServeBackendCli, ServeCli, ServeRelayCli, ServeStdioCli};
-    use crate::server::{build_app, run, ServeConfig};
+    use crate::server::{build_app, run, ServeConfig, GET_STREAM_CAPACITY};
 
     fn stdio_cli() -> ServeCli {
         ServeCli {
@@ -1766,6 +2060,7 @@ mod tests {
             auth_headers: Vec::new(),
             allow_origins: Vec::new(),
             idle_timeout: None,
+            max_sessions: None,
             log_level: Some(crate::cli::LogLevelArg::Warn),
             log_file: None,
             config: None,
@@ -1898,6 +2193,7 @@ mod tests {
             auth_headers: Vec::new(),
             allow_origins: Vec::new(),
             idle_timeout: None,
+            max_sessions: None,
             log_level: Some(crate::cli::LogLevelArg::Warn),
             log_file: None,
             config: None,
@@ -1929,5 +2225,126 @@ mod tests {
         run(config, async {})
             .await
             .expect("run should stop cleanly");
+    }
+
+    #[tokio::test]
+    async fn open_get_stream_does_not_deadlock_above_channel_capacity() {
+        use std::sync::Arc;
+        use tokio::sync::mpsc;
+
+        // Exercise SessionState::open_get_stream directly with > GET_STREAM_CAPACITY queued events.
+        let config = ServeConfig::from_cli(stdio_cli()).expect("config");
+        let registry = super::SessionRegistry::new(config.backend.clone(), config.max_sessions);
+        let (tx, _rx) = mpsc::channel(4);
+        let transport = crate::transport::build_transport(
+            crate::config::Config {
+                url: "http://127.0.0.1:1/mcp".parse().expect("url"),
+                transport: crate::config::TransportMode::Auto,
+                headers: reqwest::header::HeaderMap::new(),
+                timeout: std::time::Duration::from_secs(1),
+                socks5: None,
+                retry: crate::config::RetryConfig {
+                    count: 0,
+                    base_delay: std::time::Duration::from_millis(10),
+                },
+                logging: crate::config::LoggingConfig {
+                    level: crate::config::LogLevel::Warn,
+                    file: None,
+                },
+            },
+            tx,
+        )
+        .expect("transport");
+
+        let session = Arc::new(super::SessionState {
+            id: "ferry-test".to_string(),
+            registry,
+            backend: super::SessionBackend::Relay(super::RelaySessionBackend { transport }),
+            protocol_version: tokio::sync::RwLock::new(Some("2025-11-25".to_string())),
+            initialize_request_id: tokio::sync::RwLock::new(None),
+            pending_state: std::sync::Mutex::new(super::PendingState {
+                closed: false,
+                requests: std::collections::HashMap::new(),
+            }),
+            delivery: std::sync::Mutex::new(super::SseDeliveryState::new()),
+            last_activity: std::sync::Mutex::new(std::time::Instant::now()),
+            legacy_cleanup_task: tokio::sync::Mutex::new(None),
+            relay_tasks: tokio::sync::Mutex::new(tokio::task::JoinSet::new()),
+            legacy_session: false,
+        });
+
+        let total = GET_STREAM_CAPACITY + 50;
+        for index in 0..total {
+            session
+                .queue_backend_message(json!({"jsonrpc": "2.0", "method": "n", "params": index}))
+                .expect("queue");
+        }
+
+        let (_stream_id, prefix, _receiver, replaced) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            session.open_get_stream(None),
+        )
+        .await
+        .expect("open_get_stream must not deadlock")
+        .expect("open_get_stream succeeded");
+        assert!(!replaced);
+        assert_eq!(prefix.len(), total);
+    }
+
+    #[tokio::test]
+    async fn replaced_legacy_stream_drop_does_not_arm_cleanup() {
+        use std::sync::Arc;
+        use tokio::sync::mpsc;
+
+        let config = ServeConfig::from_cli(stdio_cli()).expect("config");
+        let registry = super::SessionRegistry::new(config.backend.clone(), config.max_sessions);
+        let (tx, _rx) = mpsc::channel(4);
+        let transport = crate::transport::build_transport(
+            crate::config::Config {
+                url: "http://127.0.0.1:1/mcp".parse().expect("url"),
+                transport: crate::config::TransportMode::Auto,
+                headers: reqwest::header::HeaderMap::new(),
+                timeout: std::time::Duration::from_secs(1),
+                socks5: None,
+                retry: crate::config::RetryConfig {
+                    count: 0,
+                    base_delay: std::time::Duration::from_millis(10),
+                },
+                logging: crate::config::LoggingConfig {
+                    level: crate::config::LogLevel::Warn,
+                    file: None,
+                },
+            },
+            tx,
+        )
+        .expect("transport");
+
+        let session = Arc::new(super::SessionState {
+            id: "ferry-legacy-test".to_string(),
+            registry,
+            backend: super::SessionBackend::Relay(super::RelaySessionBackend { transport }),
+            protocol_version: tokio::sync::RwLock::new(Some("2025-11-25".to_string())),
+            initialize_request_id: tokio::sync::RwLock::new(None),
+            pending_state: std::sync::Mutex::new(super::PendingState {
+                closed: false,
+                requests: std::collections::HashMap::new(),
+            }),
+            delivery: std::sync::Mutex::new(super::SseDeliveryState::new()),
+            last_activity: std::sync::Mutex::new(std::time::Instant::now()),
+            legacy_cleanup_task: tokio::sync::Mutex::new(None),
+            relay_tasks: tokio::sync::Mutex::new(tokio::task::JoinSet::new()),
+            legacy_session: true,
+        });
+
+        let (stream_1, _, _rx1, _) = session.open_get_stream(None).await.expect("stream 1");
+        let (_stream_2, _, _rx2, replaced) = session.open_get_stream(None).await.expect("stream 2");
+        assert!(replaced);
+
+        // Dropping the old replaced stream must NOT arm legacy cleanup while stream 2 is live.
+        session.on_stream_dropped(stream_1).await;
+        assert!(
+            session.legacy_cleanup_task.lock().await.is_none(),
+            "old replaced stream drop must not schedule cleanup for a live reconnected session"
+        );
     }
 }

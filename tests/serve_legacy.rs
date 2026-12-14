@@ -160,6 +160,58 @@ async fn serve_legacy_relay_tunnels_to_upstream_ferry() -> Result<(), Box<dyn st
     Ok(())
 }
 
+#[tokio::test]
+async fn serve_legacy_relay_accepts_slow_tool_calls_past_post_timeout(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut upstream = FerryProcess::spawn_stdio().await?;
+    let mut relay =
+        FerryProcess::spawn_relay(&format!("{}/mcp", upstream.base_url), "streamable-http").await?;
+    let (sender, mut receiver) = mpsc::channel(32);
+
+    // Client POST timeout is 1s, while the tool call takes 1.5s.
+    let mut config = legacy_transport_config(&format!("{}/sse", relay.base_url))?;
+    config.timeout = Duration::from_secs(1);
+    let transport = build_transport(config, sender)?;
+
+    transport.connect().await?;
+    assert!(transport
+        .send(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": PROTOCOL_VERSION }
+        }))
+        .await?
+        .is_none());
+    let _initialize = next_message(&mut receiver).await?;
+    let _ready = next_message(&mut receiver).await?;
+
+    // POST /messages must return 202 Accepted immediately rather than blocking on the 1.5s call.
+    assert!(transport
+        .send(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "delayed_echo",
+            "params": {
+                "value": "slow-legacy-relay",
+                "delayMs": 1500
+            }
+        }))
+        .await?
+        .is_none());
+
+    let echo = next_message(&mut receiver).await?;
+    assert_eq!(
+        echo["result"]["echo"],
+        Value::String("slow-legacy-relay".to_string())
+    );
+
+    transport.shutdown().await?;
+    relay.shutdown().await?;
+    upstream.shutdown().await?;
+    Ok(())
+}
+
 fn legacy_transport_config(url: &str) -> Result<Config, Box<dyn std::error::Error>> {
     Ok(Config {
         url: url.parse()?,

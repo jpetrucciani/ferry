@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::sync::Arc;
 
 use clap::Parser;
@@ -11,6 +13,7 @@ use ferry::transport::{build_transport, TransportEvent};
 use serde_json::{json, Value};
 use tokio::signal;
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
@@ -48,6 +51,8 @@ async fn run_proxy(config: Config) -> Result<()> {
 
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
+    let mut in_flight = JoinSet::new();
+    let mut fatal_error: Option<Error> = None;
 
     loop {
         tokio::select! {
@@ -62,9 +67,10 @@ async fn run_proxy(config: Config) -> Result<()> {
                         // keep stdin and server-initiated traffic flowing. `initialize`,
                         // notifications, and responses go inline to preserve their ordering.
                         if is_request(&message) && !is_initialize(&message) {
+                            while in_flight.try_join_next().is_some() {}
                             let transport = Arc::clone(&transport);
                             let events_tx = events_tx.clone();
-                            tokio::spawn(async move {
+                            in_flight.spawn(async move {
                                 let id = message.get("id").cloned();
                                 let result = transport.send(message).await;
                                 if let Some(event) = send_outcome(id, result) {
@@ -75,10 +81,16 @@ async fn run_proxy(config: Config) -> Result<()> {
                             let id = is_request(&message).then(|| message.get("id").cloned()).flatten();
                             let result = transport.send(message).await;
                             match send_outcome(id, result) {
-                                Some(TransportEvent::Message(response)) => stdio.write_message(&response).await?,
+                                Some(TransportEvent::Message(response)) => {
+                                    if let Err(error) = stdio.write_message(&response).await {
+                                        fatal_error = Some(error);
+                                        break;
+                                    }
+                                }
                                 Some(TransportEvent::Fatal(error)) => {
                                     error!(error = %error, "transport reported fatal error");
-                                    return Err(error);
+                                    fatal_error = Some(error);
+                                    break;
                                 }
                                 None => {}
                             }
@@ -95,10 +107,16 @@ async fn run_proxy(config: Config) -> Result<()> {
             }
             event = events.recv() => {
                 match event {
-                    Some(TransportEvent::Message(message)) => stdio.write_message(&message).await?,
+                    Some(TransportEvent::Message(message)) => {
+                        if let Err(error) = stdio.write_message(&message).await {
+                            fatal_error = Some(error);
+                            break;
+                        }
+                    }
                     Some(TransportEvent::Fatal(error)) => {
                         error!(error = %error, "transport reported fatal error");
-                        return Err(error);
+                        fatal_error = Some(error);
+                        break;
                     }
                     None => {
                         warn!("transport event channel closed");
@@ -109,7 +127,12 @@ async fn run_proxy(config: Config) -> Result<()> {
         }
     }
 
-    transport.shutdown().await
+    in_flight.abort_all();
+    let shutdown_result = transport.shutdown().await;
+    if let Some(error) = fatal_error {
+        return Err(error);
+    }
+    shutdown_result
 }
 
 /// Turns the result of sending one stdin message into what, if anything, goes back to the

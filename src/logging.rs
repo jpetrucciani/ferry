@@ -1,5 +1,5 @@
-use std::fs::OpenOptions;
-use std::io::{self, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -9,30 +9,24 @@ use crate::config::LoggingConfig;
 use crate::error::{Error, Result};
 
 #[derive(Clone)]
-struct SharedWriter {
-    inner: Arc<Mutex<Box<dyn Write + Send>>>,
+struct SharedFileWriter {
+    inner: Arc<Mutex<File>>,
 }
 
-impl SharedWriter {
-    fn stderr() -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(Box::new(io::stderr()))),
-        }
-    }
-
-    fn file(path: &Path) -> Result<Self> {
+impl SharedFileWriter {
+    fn open(path: &Path) -> Result<Self> {
         let file = OpenOptions::new().create(true).append(true).open(path)?;
         Ok(Self {
-            inner: Arc::new(Mutex::new(Box::new(file))),
+            inner: Arc::new(Mutex::new(file)),
         })
     }
 }
 
-struct LockedWriter<'a> {
-    guard: std::sync::MutexGuard<'a, Box<dyn Write + Send>>,
+struct LockedFileWriter<'a> {
+    guard: std::sync::MutexGuard<'a, File>,
 }
 
-impl Write for LockedWriter<'_> {
+impl Write for LockedFileWriter<'_> {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
         self.guard.write(buffer)
     }
@@ -42,15 +36,15 @@ impl Write for LockedWriter<'_> {
     }
 }
 
-impl<'a> MakeWriter<'a> for SharedWriter {
-    type Writer = LockedWriter<'a>;
+impl<'a> MakeWriter<'a> for SharedFileWriter {
+    type Writer = LockedFileWriter<'a>;
 
     fn make_writer(&'a self) -> Self::Writer {
         let guard = match self.inner.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        LockedWriter { guard }
+        LockedFileWriter { guard }
     }
 }
 
@@ -59,7 +53,7 @@ pub fn init(config: &LoggingConfig) -> Result<()> {
 
     match &config.file {
         Some(path) => {
-            let writer = SharedWriter::file(path)?;
+            let writer = SharedFileWriter::open(path)?;
             tracing_subscriber::fmt()
                 .with_max_level(level)
                 .json()
@@ -71,11 +65,10 @@ pub fn init(config: &LoggingConfig) -> Result<()> {
                 })?;
         }
         None => {
-            let writer = SharedWriter::stderr();
             tracing_subscriber::fmt()
                 .with_max_level(level)
-                .with_writer(writer)
-                .with_ansi(true)
+                .with_writer(io::stderr)
+                .with_ansi(io::stderr().is_terminal())
                 .try_init()
                 .map_err(|error| {
                     Error::Message(format!("failed to initialize logging: {error}"))

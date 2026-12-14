@@ -28,6 +28,7 @@ pub enum Error {
     InvalidContentType(String),
     InvalidResponse(String),
     CompatibilityFallback(reqwest::StatusCode),
+    DuplicateRequestId(String),
     SessionExpired,
     Shutdown,
     Message(String),
@@ -47,11 +48,8 @@ impl Display for Error {
             Self::InvalidConfigPath(path) => {
                 write!(formatter, "config file does not exist: {}", path.display())
             }
-            Self::InvalidSocks5Auth(value) => {
-                write!(
-                    formatter,
-                    "invalid SOCKS5 auth, expected USER:PASS: {value}"
-                )
+            Self::InvalidSocks5Auth(reason) => {
+                write!(formatter, "invalid SOCKS5 auth: {reason}")
             }
             Self::InvalidTimeout(value) => {
                 write!(formatter, "timeout must be at least 1 second, got {value}")
@@ -67,7 +65,7 @@ impl Display for Error {
             }
             Self::InvalidTransport(value) => write!(formatter, "invalid transport: {value}"),
             Self::InvalidLogLevel(value) => write!(formatter, "invalid log level: {value}"),
-            Self::InvalidHeader(value) => write!(formatter, "invalid header: {value}"),
+            Self::InvalidHeader(reason) => write!(formatter, "invalid header: {reason}"),
             Self::InvalidEnvInterpolation(value) => {
                 write!(
                     formatter,
@@ -82,6 +80,12 @@ impl Display for Error {
                 write!(
                     formatter,
                     "compatibility fallback triggered by HTTP status {status}"
+                )
+            }
+            Self::DuplicateRequestId(id) => {
+                write!(
+                    formatter,
+                    "request id {id} is already outstanding for this session"
                 )
             }
             Self::SessionExpired => formatter.write_str("remote MCP session expired"),

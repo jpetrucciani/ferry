@@ -13,11 +13,9 @@ use crate::cli::{
     LogLevelArg, ProxyCli, ServeBackendCli, ServeCli, ServeRelayCli, ServeStdioCli, TransportArg,
 };
 use crate::error::{Error, Result};
+use crate::protocol::{DEFAULT_RETRY_COUNT, DEFAULT_RETRY_DELAY_MS, DEFAULT_TIMEOUT_SECONDS};
 use crate::server::ServeConfig;
 
-const DEFAULT_TIMEOUT_SECONDS: u64 = 30;
-const DEFAULT_RETRY_COUNT: usize = 3;
-const DEFAULT_RETRY_DELAY_MS: u64 = 1_000;
 const DEFAULT_SERVE_PATH: &str = "/mcp";
 const DEFAULT_SERVE_LEGACY_SSE_PATH: &str = "/sse";
 const DEFAULT_SERVE_LEGACY_MESSAGES_PATH: &str = "/messages";
@@ -84,7 +82,6 @@ struct FileConfig {
     socks5: Option<FileSocks5Config>,
     retry: Option<FileRetryConfig>,
     logging: Option<FileLoggingConfig>,
-    serve: Option<FileServeConfig>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -115,6 +112,7 @@ struct FileServeConfig {
     health_path: Option<String>,
     allow_origins: Option<Vec<String>>,
     idle_timeout: Option<u64>,
+    max_sessions: Option<usize>,
     auth: Option<FileServeAuthConfig>,
     logging: Option<FileLoggingConfig>,
     stdio: Option<FileServeStdioConfig>,
@@ -169,6 +167,7 @@ struct PartialServeConfig {
     auth_headers: BTreeMap<String, String>,
     allow_origins: Option<Vec<String>>,
     idle_timeout_seconds: Option<u64>,
+    max_sessions: Option<usize>,
     log_level: Option<LogLevel>,
     log_file: Option<PathBuf>,
     backend: Option<PartialServeBackendConfig>,
@@ -212,8 +211,7 @@ impl Config {
         let merged = merge_configs(file_config, env_config, cli_config);
 
         let url = match merged.url {
-            Some(value) => Url::parse(&value)
-                .map_err(|error| Error::Message(format!("invalid URL: {error}")))?,
+            Some(value) => parse_http_url(&value)?,
             None => return Err(Error::MissingUrl),
         };
 
@@ -294,7 +292,7 @@ fn discover_config(
         return Err(Error::InvalidConfigPath(path.to_path_buf()));
     }
 
-    if let Some(path) = env_path {
+    if let Some(path) = env_path.filter(|value| !value.is_empty()) {
         let path = PathBuf::from(path);
         if path.exists() {
             return Ok(Some(path));
@@ -327,7 +325,14 @@ fn default_serve_listen() -> SocketAddr {
 }
 
 fn load_file_config(path: &Path) -> Result<PartialConfig> {
-    let config: FileConfig = load_file_value(path)?.try_into()?;
+    let mut value = read_file_toml(path)?;
+    // Ignore `[serve]` during client-mode interpolation so serve-only `${VAR}` entries
+    // do not prevent running `ferry` in client mode.
+    if let toml::Value::Table(table) = &mut value {
+        table.remove("serve");
+    }
+    interpolate_env(&mut value)?;
+    let config: FileConfig = value.try_into()?;
 
     let mut partial = PartialConfig {
         url: config.url,
@@ -371,8 +376,16 @@ fn load_file_config(path: &Path) -> Result<PartialConfig> {
 }
 
 fn load_file_serve_config(path: &Path) -> Result<PartialServeConfig> {
-    let config: FileConfig = load_file_value(path)?.try_into()?;
-    let serve = config.serve.unwrap_or_default();
+    let mut value = read_file_toml(path)?;
+    // Interpolate only `[serve]` so client-mode `${VAR}` entries do not break `ferry serve`.
+    let serve: FileServeConfig = match value.as_table_mut().and_then(|table| table.remove("serve"))
+    {
+        Some(mut serve_value) => {
+            interpolate_env(&mut serve_value)?;
+            serve_value.try_into()?
+        }
+        None => FileServeConfig::default(),
+    };
 
     let backend = match (serve.stdio, serve.relay) {
         (Some(stdio), None) => Some(PartialServeBackendConfig::Stdio(PartialServeStdioConfig {
@@ -417,6 +430,7 @@ fn load_file_serve_config(path: &Path) -> Result<PartialServeConfig> {
         )?,
         allow_origins: serve.allow_origins,
         idle_timeout_seconds: serve.idle_timeout,
+        max_sessions: serve.max_sessions,
         log_level: match serve
             .logging
             .as_ref()
@@ -433,10 +447,9 @@ fn load_file_serve_config(path: &Path) -> Result<PartialServeConfig> {
     })
 }
 
-fn load_file_value(path: &Path) -> Result<toml::Value> {
+fn read_file_toml(path: &Path) -> Result<toml::Value> {
     let contents = fs::read_to_string(path)?;
-    let mut value: toml::Value = toml::from_str(&contents)?;
-    interpolate_env(&mut value)?;
+    let value: toml::Value = toml::from_str(&contents)?;
     Ok(value)
 }
 
@@ -494,6 +507,7 @@ fn load_env_serve_config() -> Result<PartialServeConfig> {
         auth_headers: load_env_header_map("FERRY_SERVE_AUTH_HEADER_")?,
         allow_origins: read_env_csv("FERRY_SERVE_ALLOW_ORIGINS"),
         idle_timeout_seconds: read_env_u64("FERRY_SERVE_IDLE_TIMEOUT")?,
+        max_sessions: read_env_usize("FERRY_SERVE_MAX_SESSIONS")?,
         log_level: match env::var("FERRY_SERVE_LOG_LEVEL").ok() {
             Some(value) => Some(parse_log_level(&value)?),
             None => None,
@@ -553,6 +567,7 @@ fn load_cli_serve_config(cli: &ServeCli) -> Result<PartialServeConfig> {
         auth_headers: parse_header_inputs(&cli.auth_headers)?,
         allow_origins: (!cli.allow_origins.is_empty()).then_some(cli.allow_origins.clone()),
         idle_timeout_seconds: cli.idle_timeout,
+        max_sessions: cli.max_sessions,
         log_level: cli.log_level.map(LogLevel::from),
         log_file: cli.log_file.clone(),
         backend,
@@ -639,6 +654,9 @@ fn apply_serve_partial(target: &mut PartialServeConfig, overlay: PartialServeCon
     }
     if overlay.idle_timeout_seconds.is_some() {
         target.idle_timeout_seconds = overlay.idle_timeout_seconds;
+    }
+    if overlay.max_sessions.is_some() {
+        target.max_sessions = overlay.max_sessions;
     }
     if overlay.log_level.is_some() {
         target.log_level = overlay.log_level;
@@ -728,6 +746,7 @@ fn resolve_serve_cli(partial: PartialServeConfig) -> Result<ServeCli> {
         auth_headers: header_map_to_inputs(partial.auth_headers),
         allow_origins: partial.allow_origins.unwrap_or_default(),
         idle_timeout: partial.idle_timeout_seconds,
+        max_sessions: partial.max_sessions,
         log_level: Some(partial.log_level.unwrap_or(LogLevel::Warn).into()),
         log_file: partial.log_file,
         config: None,
@@ -769,6 +788,17 @@ fn build_headers(values: &BTreeMap<String, String>) -> Result<HeaderMap> {
     Ok(headers)
 }
 
+fn parse_http_url(value: &str) -> Result<Url> {
+    let url = Url::parse(value).map_err(|error| Error::Message(format!("invalid URL: {error}")))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(Error::Message(format!(
+            "unsupported URL scheme '{}', expected http or https",
+            url.scheme()
+        )));
+    }
+    Ok(url)
+}
+
 fn build_socks5_config(
     address: Option<String>,
     auth: Option<String>,
@@ -782,7 +812,9 @@ fn build_socks5_config(
                 None => None,
             },
         })),
-        (None, Some(value)) => Err(Error::InvalidSocks5Auth(value)),
+        (None, Some(_)) => Err(Error::InvalidSocks5Auth(
+            "socks5 auth requires a socks5 proxy address".to_string(),
+        )),
     }
 }
 
@@ -792,7 +824,9 @@ fn parse_socks5_auth(value: &str) -> Result<Socks5Auth> {
             username: username.to_string(),
             password: password.to_string(),
         }),
-        _ => Err(Error::InvalidSocks5Auth(value.to_string())),
+        _ => Err(Error::InvalidSocks5Auth(
+            "expected USER:PASS with a non-empty username".to_string(),
+        )),
     }
 }
 
@@ -821,7 +855,7 @@ fn split_header(input: &str) -> Result<(String, String)> {
         Some((name, value)) if !name.trim().is_empty() => {
             Ok((canonicalize_header_name(name), value.to_string()))
         }
-        _ => Err(Error::InvalidHeader(input.to_string())),
+        _ => Err(Error::InvalidHeader("expected NAME=VALUE".to_string())),
     }
 }
 
@@ -829,7 +863,9 @@ fn normalize_header_map(headers: BTreeMap<String, String>) -> Result<BTreeMap<St
     let mut normalized = BTreeMap::new();
     for (name, value) in headers {
         if name.trim().is_empty() {
-            return Err(Error::InvalidHeader(name));
+            return Err(Error::InvalidHeader(
+                "header name cannot be empty".to_string(),
+            ));
         }
         normalized.insert(canonicalize_header_name(&name), value);
     }
@@ -856,13 +892,22 @@ fn load_env_header_map(prefix: &str) -> Result<BTreeMap<String, String>> {
     let mut headers = BTreeMap::new();
     for (key, value) in env::vars() {
         if let Some(name) = key.strip_prefix(prefix) {
-            headers.insert(canonicalize_header_name(name), value);
+            if name.trim().is_empty() {
+                return Err(Error::InvalidHeader(format!(
+                    "empty header name in environment variable {key}"
+                )));
+            }
+            headers.insert(canonicalize_env_header_name(name), value);
         }
     }
     normalize_header_map(headers)
 }
 
 fn canonicalize_header_name(name: &str) -> String {
+    name.trim().to_ascii_lowercase()
+}
+
+fn canonicalize_env_header_name(name: &str) -> String {
     name.trim().replace('_', "-").to_ascii_lowercase()
 }
 
@@ -1060,6 +1105,34 @@ mod tests {
         LOCK.get_or_init(|| Mutex::new(()))
     }
 
+    struct EnvGuard {
+        saved: Vec<(String, Option<std::ffi::OsString>)>,
+    }
+
+    impl EnvGuard {
+        fn new() -> Self {
+            Self { saved: Vec::new() }
+        }
+
+        fn set(&mut self, key: &str, value: impl AsRef<std::ffi::OsStr>) {
+            if !self.saved.iter().any(|(k, _)| k == key) {
+                self.saved.push((key.to_string(), env::var_os(key)));
+            }
+            env::set_var(key, value);
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, original) in self.saved.drain(..).rev() {
+                match original {
+                    Some(value) => env::set_var(key, value),
+                    None => env::remove_var(key),
+                }
+            }
+        }
+    }
+
     fn empty_proxy_cli(config: Option<PathBuf>) -> ProxyCli {
         ProxyCli {
             url: None,
@@ -1087,6 +1160,7 @@ mod tests {
             auth_headers: Vec::new(),
             allow_origins: Vec::new(),
             idle_timeout: None,
+            max_sessions: None,
             log_level: None,
             log_file: None,
             config,
@@ -1302,5 +1376,102 @@ args = ["--stdio"]
         env::remove_var("FERRY_SERVE_RELAY_TRANSPORT");
         env::remove_var("FERRY_SERVE_RELAY_HEADER_AUTHORIZATION");
         env::remove_var("FERRY_SERVE_RELAY_RETRY");
+    }
+
+    #[test]
+    fn scopes_env_interpolation_to_active_mode() {
+        let _guard = env_lock().lock().expect("env lock");
+        let mut env_guard = EnvGuard::new();
+        let temp_dir = tempdir().expect("temp dir");
+        let path = temp_dir.path().join("shared.toml");
+        fs::write(
+            &path,
+            r#"
+url = "https://client.example.com/mcp"
+
+[headers]
+authorization = "Bearer ${FERRY_ONLY_CLIENT_VAR}"
+
+[serve]
+listen = "127.0.0.1:9100"
+
+[serve.auth]
+bearer_token = "${FERRY_ONLY_SERVE_VAR}"
+
+[serve.stdio]
+command = "example-mcp"
+"#,
+        )
+        .expect("write config");
+
+        env_guard.set("FERRY_ONLY_CLIENT_VAR", "client-secret");
+        let client_cfg = Config::load(empty_proxy_cli(Some(path.clone())))
+            .expect("client load should ignore unset serve vars");
+        assert_eq!(
+            client_cfg
+                .headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer client-secret")
+        );
+
+        drop(env_guard);
+        let mut env_guard = EnvGuard::new();
+        env_guard.set("FERRY_ONLY_SERVE_VAR", "serve-secret");
+        let serve_cfg = ServeConfig::load(empty_serve_cli(Some(path)))
+            .expect("serve load should ignore unset client vars");
+        assert_eq!(serve_cfg.auth.bearer_token.as_deref(), Some("serve-secret"));
+    }
+
+    #[test]
+    fn preserves_underscores_in_cli_headers_and_redacts_socks5_password() {
+        let _guard = env_lock().lock().expect("env lock");
+        let mut env_guard = EnvGuard::new();
+        env_guard.set("FERRY_CONFIG", "");
+        env_guard.set("FERRY_HEADER_X_ENV_KEY", "from-env");
+
+        let config = Config::load(ProxyCli {
+            url: Some("https://example.com/mcp".to_string()),
+            headers: vec!["X_Custom_Header=cli-val".to_string()],
+            ..empty_proxy_cli(None)
+        })
+        .expect("load config");
+
+        assert_eq!(
+            config
+                .headers
+                .get("x_custom_header")
+                .and_then(|v| v.to_str().ok()),
+            Some("cli-val")
+        );
+        assert_eq!(
+            config
+                .headers
+                .get("x-env-key")
+                .and_then(|v| v.to_str().ok()),
+            Some("from-env")
+        );
+
+        let err = Config::load(ProxyCli {
+            url: Some("https://example.com/mcp".to_string()),
+            socks5_auth: Some("alice:super-secret-password".to_string()),
+            ..empty_proxy_cli(None)
+        })
+        .expect_err("socks5 auth without address should fail");
+        assert!(
+            !err.to_string().contains("super-secret-password"),
+            "error leaked password: {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_non_http_url_schemes() {
+        let _guard = env_lock().lock().expect("env lock");
+        let err = Config::load(ProxyCli {
+            url: Some("file:///etc/passwd".to_string()),
+            ..empty_proxy_cli(None)
+        })
+        .expect_err("non-http scheme must be rejected");
+        assert!(err.to_string().contains("unsupported URL scheme"));
     }
 }
